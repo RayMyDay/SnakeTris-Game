@@ -1,12 +1,21 @@
 #include <TFT_eSPI.h>
 #include <SPI.h>
 #include "tet.h"
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEServer.h>
 #define BTN_DOWN 0
 #define BTN_SELECT 35
 #define BTN_LEFT 32
 #define BACKLIGHT 4
 #define BUZZER_PIN 25
 TFT_eSPI tft = TFT_eSPI(); 
+
+#define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+
+volatile char bleCommand = 0;
+bool bleConnected = false;
 
 uint16_t BlockImage[8][12][12];                            // Block
 uint16_t backBuffer[220][110];                             // GAME AREA
@@ -47,18 +56,67 @@ int pom4=0;
 int score=0;
 int lvl=1;
 
+const int SNAKE_CELL = 10;
+const int SNAKE_COLS = 13;
+const int SNAKE_ROWS = 20;
+const int SNAKE_OFFSET_X = 2;
+const int SNAKE_OFFSET_Y = 20;
+
+int snakeX = 6;
+int snakeY = 10;
+int snakeDirX = 1;
+int snakeDirY = 0;
+
+unsigned long lastSnakeMove = 0;
+const int snakeSpeed = 180;
+
+bool snakeScreenDrawn = false;
+
 enum State { MENU, SNAKE, TETRIS, CREDITS };
 State currentState = MENU;
 static const unsigned char PROGMEM image_bluetooth_bits[] = {0x01,0x00,0x02,0x80,0x02,0x40,0x22,0x20,0x12,0x20,0x0a,0x40,0x06,0x80,0x03,0x00,0x06,0x80,0x0a,0x40,0x12,0x20,0x22,0x20,0x02,0x40,0x02,0x80,0x01,0x00,0x00,0x00};
 int menuIndex = 0;
 
+int foodX = 3;
+int foodY = 5;
+bool foodDrawn = false;
+
+const int MAX_SNAKE_LEN = SNAKE_COLS * SNAKE_ROWS;
+
+int snakeBodyX[MAX_SNAKE_LEN];
+int snakeBodyY[MAX_SNAKE_LEN];
+int snakeLength = 1;
+
+class MyCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *pCharacteristic) {
+    String value = pCharacteristic->getValue();
+
+    if (value.length() > 0) {
+      bleCommand = value[0];
+    }
+  }
+};
+
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    bleConnected = true;
+  }
+
+  void onDisconnect(BLEServer* pServer) {
+    bleConnected = false;
+    pServer->getAdvertising()->start();
+  }
+};
+
 void setup() {
   tft.init();
+  initBLE();
   pinMode(BACKLIGHT, OUTPUT);
   digitalWrite(BACKLIGHT, HIGH);
   pinMode(BTN_DOWN, INPUT_PULLUP);
   pinMode(BTN_SELECT, INPUT_PULLUP);
   pinMode(BTN_LEFT, INPUT_PULLUP);
+  randomSeed(micros());
   ledcAttach(BUZZER_PIN, 2000, 8);
   ledcWriteTone(BUZZER_PIN, 0);
   initTetris();
@@ -81,17 +139,74 @@ void loop() {
       break;
       
     case CREDITS:
+      if (menuInput() || digitalRead(BTN_SELECT) == LOW || digitalRead(BTN_DOWN) == LOW) {
+        currentState = MENU;
+        drawMenu();
+        delay(200);
+      }
       break;
   }
 }
 
+void initBLE() {
+  BLEDevice::init("SnakeTris-ESP32");
+
+  BLEServer *pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+
+  BLECharacteristic *pCharacteristic = pService->createCharacteristic(
+    CHARACTERISTIC_UUID,
+    BLECharacteristic::PROPERTY_READ |
+    BLECharacteristic::PROPERTY_WRITE
+  );
+
+  pCharacteristic->setCallbacks(new MyCallbacks());
+  pCharacteristic->setValue("Ready");
+
+  pService->start();
+  pServer->getAdvertising()->start();
+}
+
+bool takeBLE(char cmd) {
+  if (bleCommand == cmd) {
+    bleCommand = 0;
+    return true;
+  }
+  return false;
+}
+
+bool leftInput() {
+  return digitalRead(BTN_DOWN) == LOW || takeBLE('L');
+}
+
+bool rightInput() {
+  return digitalRead(BTN_SELECT) == LOW || takeBLE('R');
+}
+
+bool rotateInput() {
+  return digitalRead(BTN_LEFT) == LOW || takeBLE('U');
+}
+
+bool selectInput() {
+  return digitalRead(BTN_SELECT) == LOW || takeBLE('P');
+}
+
+bool menuInput() {
+  return takeBLE('M');
+}
+
 void drawMenu() {
-  tft.fillScreen(0x0);
-  tft.setTextColor(0xFFFF);
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextSize(1);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextPadding(0);
+
   tft.drawString("SnakeTris", 42, 10);
-  tft.drawLine(43, 20, 93, 20, 0xFFFF);
-  tft.drawBitmap(119, 4, image_bluetooth_bits, 14, 16, 0xFFFF);
+  tft.drawLine(43, 20, 93, 20, TFT_WHITE);
+  tft.drawBitmap(119, 4, image_bluetooth_bits, 14, 16, TFT_WHITE);
 
   tft.drawString((menuIndex == 0 ? "> " : "  ") + String("Play Snake"), 30, 62);
   tft.drawString((menuIndex == 1 ? "> " : "  ") + String("Play Blocks"), 30, 78);
@@ -99,45 +214,57 @@ void drawMenu() {
 }
 
 void checkMenuButtons() {
-  if (digitalRead(BTN_DOWN) == LOW) {
+  if (leftInput()) {
     menuIndex++;
     if (menuIndex > 2) menuIndex = 0;
-    drawMenu(); 
+    drawMenu();
     delay(200);
   }
 
-  if (digitalRead(BTN_SELECT) == LOW) {
+  if (selectInput()) {
     if (menuIndex == 0) {
+      tft.fillScreen(TFT_BLACK);
+      initSnake();
       currentState = SNAKE;
     }
-    if (menuIndex == 1) {
+    else if (menuIndex == 1) {
+      tft.fillScreen(TFT_BLACK);
       currentState = TETRIS;
       resetTetris();
       initTetris();
     }
-
-    if (menuIndex == 2) {
+    else if (menuIndex == 2) {
       currentState = CREDITS;
+      drawCredits();
     }
-    tft.fillScreen(0x0);
+
     delay(200);
   }
 }
 
 void runSnake() {
-if (digitalRead(BTN_DOWN) == LOW && digitalRead(BTN_SELECT) == LOW) {
+  if (!snakeScreenDrawn) {
+    drawSnakeGrid();
+    drawFood();
+    drawSnake();
+    foodDrawn = true;
+  }
+
+  if ((digitalRead(BTN_DOWN) == LOW && digitalRead(BTN_SELECT) == LOW) || menuInput()) {
     currentState = MENU;
-    tft.fillScreen(0x0);
+    tft.fillScreen(TFT_BLACK);
+    drawMenu();
+    snakeScreenDrawn = false;
     delay(300);
     return;
   }
 
-  tft.fillScreen(0x0);
-  tft.drawRect(0, 0, 134, 239, 0xFFFF);
+  updateSnakeDirection();
+  updateSnake();
 }
 
 void runTetris() {
-if (digitalRead(BTN_DOWN) == LOW && digitalRead(BTN_SELECT) == LOW) {
+if ((digitalRead(BTN_DOWN) == LOW && digitalRead(BTN_SELECT) == LOW) || menuInput()) {
     currentState = MENU;
     tft.fillScreen(TFT_BLACK);
     drawMenu();
@@ -146,6 +273,26 @@ if (digitalRead(BTN_DOWN) == LOW && digitalRead(BTN_SELECT) == LOW) {
   }
   tetrisLoop();
 }
+
+void drawCredits() {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextDatum(MC_DATUM);
+
+  tft.drawString("Credits", 67, 40, 2);
+  tft.drawLine(35, 55, 100, 55, TFT_WHITE);
+
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString("Created by", 67, 95, 2);
+
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.drawString("Raymond Lin", 67, 125, 2);
+
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.drawString("Press Menu to return", 67, 200, 1);
+}
+
+
 
 void initTetris() {
   pinMode(37,INPUT_PULLUP);
@@ -211,9 +358,7 @@ void tetrisLoop() {
 }
 
 bool KeyPadLoop() {
-
-  // LEFT
-  if (digitalRead(BTN_DOWN) == LOW) {
+  if (digitalRead(BTN_DOWN) == LOW || takeBLE('L')) {
     if (pom == 0) {
       pom = 1;
       ClearKeys();
@@ -224,8 +369,7 @@ bool KeyPadLoop() {
     pom = 0;
   }
 
-  // RIGHT
-  if (digitalRead(BTN_SELECT) == LOW) {
+  if (digitalRead(BTN_SELECT) == LOW || takeBLE('R')) {
     if (pom2 == 0) {
       pom2 = 1;
       ClearKeys();
@@ -236,8 +380,7 @@ bool KeyPadLoop() {
     pom2 = 0;
   }
 
-  // ROTATE
-  if (digitalRead(BTN_LEFT) == LOW) {
+  if (digitalRead(BTN_LEFT) == LOW || takeBLE('U')) {
     if (pom3 == 0) {
       pom3 = 1;
       ClearKeys();
@@ -393,4 +536,161 @@ void lineClearBeep() {
   ledcWriteTone(BUZZER_PIN, 2093);
   delay(45);
   ledcWriteTone(BUZZER_PIN, 0);
+}
+
+void initSnake() {
+  snakeX = 6;
+  snakeY = 10;
+  snakeDirX = 1;
+  snakeDirY = 0;
+  snakeLength = 1;
+
+  snakeBodyX[0] = snakeX;
+  snakeBodyY[0] = snakeY;
+
+  lastSnakeMove = millis();
+  snakeScreenDrawn = false;
+  spawnFood();
+  foodDrawn = false;
+}
+
+void drawSnakeGrid() {
+  tft.fillScreen(TFT_BLACK);
+  tft.drawRect(0, 19, 135, 221, TFT_WHITE);
+
+  for (int i = 0; i <= SNAKE_COLS; i++) {
+    int x = SNAKE_OFFSET_X + i * SNAKE_CELL;
+    tft.drawLine(x, SNAKE_OFFSET_Y, x, SNAKE_OFFSET_Y + SNAKE_ROWS * SNAKE_CELL, 0x39E7);
+  }
+
+  for (int j = 0; j <= SNAKE_ROWS; j++) {
+    int y = SNAKE_OFFSET_Y + j * SNAKE_CELL;
+    tft.drawLine(SNAKE_OFFSET_X, y, SNAKE_OFFSET_X + SNAKE_COLS * SNAKE_CELL, y, 0x39E7);
+  }
+
+  tft.drawString("SNAKE", 48, 6, 1);
+  snakeScreenDrawn = true;
+}
+
+void drawSnakeBlock(int gx, int gy, uint16_t color) {
+  int px = SNAKE_OFFSET_X + gx * SNAKE_CELL + 1;
+  int py = SNAKE_OFFSET_Y + gy * SNAKE_CELL + 1;
+  tft.fillRect(px, py, SNAKE_CELL - 1, SNAKE_CELL - 1, color);
+}
+
+void updateSnakeDirection() {
+  static bool leftHeld = false;
+  static bool rightHeld = false;
+
+  bool leftPressed  = (digitalRead(BTN_DOWN) == LOW) || (bleCommand == 'L');
+  bool rightPressed = (digitalRead(BTN_SELECT) == LOW) || (bleCommand == 'R');
+
+  if (leftPressed && !leftHeld) {
+    int oldX = snakeDirX;
+    int oldY = snakeDirY;
+    snakeDirX = oldY;
+    snakeDirY = -oldX;
+    leftHeld = true;
+    if (bleCommand == 'L') bleCommand = 0;
+  }
+  if (digitalRead(BTN_DOWN) != LOW && bleCommand != 'L') {
+    leftHeld = false;
+  }
+
+  if (rightPressed && !rightHeld) {
+    int oldX = snakeDirX;
+    int oldY = snakeDirY;
+    snakeDirX = -oldY;
+    snakeDirY = oldX;
+    rightHeld = true;
+    if (bleCommand == 'R') bleCommand = 0;
+  }
+  if (digitalRead(BTN_SELECT) != LOW && bleCommand != 'R') {
+    rightHeld = false;
+  }
+}
+
+void updateSnake() {
+  if (millis() - lastSnakeMove < snakeSpeed) return;
+  lastSnakeMove = millis();
+
+  int newX = snakeBodyX[0] + snakeDirX;
+  int newY = snakeBodyY[0] + snakeDirY;
+
+  if (newX < 0) newX = SNAKE_COLS - 1;
+  if (newX >= SNAKE_COLS) newX = 0;
+  if (newY < 0) newY = SNAKE_ROWS - 1;
+  if (newY >= SNAKE_ROWS) newY = 0;
+
+  if (snakeHitsSelf(newX, newY)) {
+    initSnake();
+    drawSnakeGrid();
+    drawFood();
+    drawSnake();
+    return;
+  }
+
+  bool ateFood = (newX == foodX && newY == foodY);
+
+  int oldTailX = snakeBodyX[snakeLength - 1];
+  int oldTailY = snakeBodyY[snakeLength - 1];
+
+  if (ateFood && snakeLength < MAX_SNAKE_LEN) {
+    snakeLength++;
+  } else {
+    drawSnakeBlock(oldTailX, oldTailY, TFT_BLACK);
+  }
+
+  for (int i = snakeLength - 1; i > 0; i--) {
+    snakeBodyX[i] = snakeBodyX[i - 1];
+    snakeBodyY[i] = snakeBodyY[i - 1];
+  }
+
+  snakeBodyX[0] = newX;
+  snakeBodyY[0] = newY;
+
+  snakeX = newX;
+  snakeY = newY;
+
+  if (ateFood) {
+    spawnFood();
+    drawFood();
+  }
+
+  drawSnake();
+}
+
+bool foodOnSnake(int x, int y) {
+  for (int i = 0; i < snakeLength; i++) {
+    if (snakeBodyX[i] == x && snakeBodyY[i] == y) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void spawnFood() {
+  do {
+    foodX = random(0, SNAKE_COLS);
+    foodY = random(0, SNAKE_ROWS);
+  } while (foodOnSnake(foodX, foodY));
+}
+
+void drawFood() {
+  drawSnakeBlock(foodX, foodY, TFT_RED);
+}
+
+void drawSnake() {
+  for (int i = 0; i < snakeLength; i++) {
+    drawSnakeBlock(snakeBodyX[i], snakeBodyY[i], TFT_GREEN);
+  }
+}
+
+bool snakeHitsSelf(int x, int y) {
+  for (int i = 1; i < snakeLength; i++) {
+    if (snakeBodyX[i] == x && snakeBodyY[i] == y) {
+      return true;
+    }
+  }
+  return false;
 }
